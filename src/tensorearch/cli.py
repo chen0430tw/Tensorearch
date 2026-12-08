@@ -11,7 +11,7 @@ from .diagnose import analyze_logic_file, diagnose_report, diagnose_report_json
 from .forecast import forecast_report, forecast_report_json
 from .zombie import zombie_report, zombie_report_json
 from .intervention import apply_intervention
-from .io import load_graph_from_json, load_training_trace_from_json
+from .io import graph_to_dict, load_graph_from_json, load_training_trace_from_json
 from .report import export_comparison_report, export_forecast_report, export_inspect_report, export_payload
 from .schema import Intervention
 from .space import analyze_source_file, space_report, space_report_json
@@ -21,7 +21,18 @@ from .space import analyze_source_file, space_report, space_report_json
 # forecast/zombie/inspect/space/diagnose subcommands should still work.
 
 
-def _load_graph(path: str):
+_CHECKPOINT_SUFFIXES = (".pt", ".pth", ".ckpt", ".bin")
+
+
+def _is_checkpoint(path: str) -> bool:
+    return Path(path).suffix.lower() in _CHECKPOINT_SUFFIXES
+
+
+def _load_graph(path: str, overrides: dict | None = None):
+    """Trace JSON, or a PyTorch checkpoint (.pt / .pth / .ckpt / .bin) read directly."""
+    if _is_checkpoint(path):
+        from .checkpoint import graph_from_checkpoint   # lazy: needs numpy for the weight statistics
+        return graph_from_checkpoint(path, overrides)
     return load_graph_from_json(path)
 
 
@@ -40,11 +51,33 @@ def _build_from_adapter(adapter: str, payload: dict, family: str = "", input_pat
         return graph_from_family(payload, family)
     if adapter == "source":
         return graph_from_source_file(input_path)
+    if adapter == "checkpoint":
+        return _load_graph(input_path, payload)
     raise ValueError(f"unknown adapter: {adapter}")
 
 
 def _load_payload(path: str) -> dict:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def adapted_payload(graph) -> dict:
+    """What `adapt` writes: the full trace (system / slices / edges, reloadable by
+    inspect / compare / ablate / export) with the analysis report merged in
+    (summary, top_edge_attributions, and per-slice metrics added to each slice).
+
+    Earlier versions wrote only demo_payload(graph), whose slices carry metrics but no
+    raw fields, so `adapt` → `inspect` silently produced an all-zero report."""
+    payload = graph_to_dict(graph)
+    report = demo_payload(graph)
+    metrics = {item["slice_id"]: item for item in report["slices"]}
+    for item in payload["slices"]:
+        for k, v in metrics.get(item["slice_id"], {}).items():
+            item.setdefault(k, v)
+    payload["system"]["latency_ms"] = report["system"]["latency_ms"]
+    payload["system"]["tokens_per_sec"] = report["system"]["tokens_per_sec"]
+    payload["summary"] = report["summary"]
+    payload["top_edge_attributions"] = report["top_edge_attributions"]
+    return payload
 
 
 def main() -> None:
@@ -81,8 +114,15 @@ def main() -> None:
     export_p.add_argument("--json", action="store_true", help="write machine-readable JSON output")
 
     adapt_p = sub.add_parser("adapt", help="convert a high-level architecture payload into a trace JSON")
-    adapt_p.add_argument("--adapter", choices=["transformer", "oscillator", "family", "source"], required=True)
-    adapt_p.add_argument("--input", required=True, help="adapter payload JSON or source file (for --adapter source)")
+    adapt_p.add_argument("--adapter", choices=["transformer", "oscillator", "family", "source", "checkpoint"], required=True)
+    adapt_p.add_argument("--input", required=True,
+                         help="adapter payload JSON, source file (--adapter source) or PyTorch checkpoint (--adapter checkpoint)")
+    adapt_p.add_argument("--batch-size", type=int, default=0, help="checkpoint adapter: tokens per step = batch × seq")
+    adapt_p.add_argument("--seq-len", type=int, default=0, help="checkpoint adapter: sequence length (default: from the checkpoint config)")
+    adapt_p.add_argument("--latency-ms", type=float, default=0.0, help="checkpoint adapter: measured step latency")
+    adapt_p.add_argument("--tokens-per-sec", type=float, default=0.0, help="checkpoint adapter: measured throughput")
+    adapt_p.add_argument("--device", default="", help="checkpoint adapter: device name")
+    adapt_p.add_argument("--name", default="", help="checkpoint adapter: system name (default: file name)")
     adapt_p.add_argument("--output", required=True, help="output trace JSON path")
     adapt_p.add_argument("--family", default="", help="family name (for --adapter family)")
 
@@ -236,10 +276,14 @@ def main() -> None:
         if args.adapter == "source":
             payload = {}
             graph = _build_from_adapter(args.adapter, payload, input_path=args.input)
+        elif args.adapter == "checkpoint":
+            overrides = {"batch_size": args.batch_size, "seq_len": args.seq_len, "measured_latency_ms": args.latency_ms,
+                         "measured_tokens_per_sec": args.tokens_per_sec, "device": args.device, "name": args.name}
+            graph = _build_from_adapter(args.adapter, overrides, input_path=args.input)
         else:
             payload = _load_payload(args.input)
             graph = _build_from_adapter(args.adapter, payload, family=args.family)
-        export_payload(demo_payload(graph), args.output)
+        export_payload(adapted_payload(graph), args.output)
         if args.verbose:
             print(f"[verbose] adapted adapter={args.adapter} input={args.input} output={args.output}")
         return
@@ -419,6 +463,7 @@ def _print_help() -> None:
 COMMANDS
   inspect   Inspect a model trace and report bottlenecks
             tensorearch inspect trace.json [--json] [--output out.txt]
+            tensorearch inspect model.pt [--json]      (PyTorch checkpoint, read directly)
 
   compare   Compare two traces side by side
             tensorearch compare left.json right.json [--json]
@@ -433,6 +478,18 @@ COMMANDS
             tensorearch adapt --adapter transformer --input desc.json --output trace.json
             tensorearch adapt --adapter oscillator --input desc.json --output trace.json
             tensorearch adapt --adapter family --family diffusion_unet --input desc.json --output trace.json
+            tensorearch adapt --adapter checkpoint --input model.pt --output trace.json                 [--batch-size 32] [--seq-len 1024] [--latency-ms 571] [--tokens-per-sec 54000] [--device B200]
+            The output is a full trace (reloadable by inspect / compare / ablate / export)
+            with the analysis report merged in.
+
+CHECKPOINTS (.pt / .pth / .ckpt / .bin, torch zip format)
+  inspect / compare / ablate / export accept a checkpoint wherever they take a trace.
+  Read without torch and without executing anything in the file (restricted unpickler).
+  Slices come from the real weights: per-layer attention / FFN, embedding, output head
+  (tied heads reuse the embedding weights, counted once); weight_bytes = parameter MB,
+  flops = 2 x matmul params x tokens (GFLOP), per-slice weight norm / RMS / max |w| /
+  non-finite count in slice metadata. Latency and throughput are not in a checkpoint:
+  pass them to adapt if you want them in the trace.
 
   space     Classify source code into one of 15 model families
             tensorearch space --source-file model.py [--json]

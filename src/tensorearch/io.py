@@ -1,12 +1,45 @@
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 from .features import enrich_graph
 from .graph import ArchitectureGraph
 from .schema import SliceEdge, SliceState, SystemTrace, TrainingStep, TrainingTrace
 
+# Raw trace fields: at least one of these must be present for a payload to be a
+# loadable trace rather than an analysis report (demo_payload output).
+_RAW_SYSTEM_KEYS = ("num_layers", "hidden_size", "measured_latency_ms", "measured_tokens_per_sec", "model_arch")
+_RAW_SLICE_KEYS = ("flops", "kernel_time_ms", "measured_latency_ms", "hidden_size", "tokens_in", "memory_bytes")
+
+
+def graph_to_dict(graph: ArchitectureGraph) -> dict:
+    """Serialize a graph into the trace format load_graph_from_dict reads (lossless round-trip)."""
+    return {
+        "system": asdict(graph.system) if graph.system else {},
+        "slices": [asdict(s) for s in graph.slices],
+        "edges": [asdict(e) for e in graph.edges],
+    }
+
+
+def _is_report_only(payload: dict) -> bool:
+    """A demo_payload / inspect report has a summary and per-slice metrics but none of
+    the raw trace fields; loading it as a trace silently yields an all-zero graph."""
+    if "summary" not in payload:
+        return False
+    system_d = payload.get("system", {})
+    slices = payload.get("slices", [])
+    has_raw_system = any(k in system_d for k in _RAW_SYSTEM_KEYS)
+    has_raw_slices = any(k in item for item in slices for k in _RAW_SLICE_KEYS)
+    return not (has_raw_system or has_raw_slices)
+
 
 def load_graph_from_dict(payload: dict) -> ArchitectureGraph:
+    if _is_report_only(payload):
+        raise ValueError(
+            "this JSON is an analysis report (has 'summary' but no raw trace fields), not a trace; "
+            "loading it would give an all-zero graph. Regenerate the trace with "
+            "`tensorearch adapt ...` (its output is loadable) or pass the original trace."
+        )
     system_d = payload.get("system", {})
     graph = ArchitectureGraph(
         system=SystemTrace(

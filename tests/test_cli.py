@@ -88,6 +88,65 @@ def test_cli_adapt_transformer(tmp_path):
     assert '"predicted_bottleneck"' in text
 
 
+def _run_cli(args, root):
+    env = _env_with_src()
+    env["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run([sys.executable, "-m", "tensorearch", *args], cwd=root, env=env,
+                          capture_output=True, text=True, encoding="utf-8")
+
+
+def test_cli_adapt_output_round_trips_through_inspect(tmp_path):
+    """adapt → inspect must analyse the same graph adapt did (it used to read back all zeros)."""
+    root = Path(__file__).resolve().parents[1]
+    out = tmp_path / "adapted.json"
+    _run_cli(["adapt", "--adapter", "transformer", "--input", "examples/transformer_adapter_input.json",
+              "--output", str(out)], root).check_returncode()
+    adapted = json.loads(out.read_text(encoding="utf-8"))
+    assert adapted["system"]["num_layers"] > 0 and adapted["system"]["measured_latency_ms"] > 0
+    assert all("flops" in s and "cost" in s for s in adapted["slices"])   # raw trace fields + merged metrics
+
+    r = _run_cli(["inspect", str(out), "--json"], root)
+    r.check_returncode()
+    inspected = json.loads(r.stdout)
+    assert inspected["summary"] == adapted["summary"]
+    assert inspected["system"]["latency_ms"] == adapted["system"]["measured_latency_ms"] > 0
+    cost = {s["slice_id"]: s["cost"] for s in inspected["slices"]}
+    assert cost == {s["slice_id"]: s["cost"] for s in adapted["slices"]}
+    assert any(c > 0 for c in cost.values())
+
+    r = _run_cli(["compare", str(out), str(out), "--json"], root)   # other consumers load it too
+    r.check_returncode()
+
+
+def test_cli_inspect_rejects_report_only_json(tmp_path):
+    """A bare analysis report (no raw fields) must be refused, not inspected as an all-zero graph."""
+    root = Path(__file__).resolve().parents[1]
+    report = tmp_path / "report.json"
+    r = _run_cli(["inspect", "examples/sample_trace.json", "--json"], root)
+    r.check_returncode()
+    report.write_text(r.stdout, encoding="utf-8")
+    r = _run_cli(["inspect", str(report)], root)
+    assert r.returncode != 0
+    assert "analysis report" in r.stderr
+
+
+def test_cli_forecast_flags_missing_signals(tmp_path):
+    """Traces with grad_norm / curvature all zero: the CLI must say so and cap confidence at 0.25."""
+    root = Path(__file__).resolve().parents[1]
+    steps = [{"step": 100 * i, "train_loss": 0.9 - 0.02 * i, "val_metric": 0.4 + 0.03 * i,
+              "train_loss_kind": "raw_step_mean", "val_metric_observed": True} for i in range(1, 30)]
+    trace = tmp_path / "poor.json"
+    trace.write_text(json.dumps({"run_id": "poor", "steps": steps}), encoding="utf-8")
+    r = _run_cli(["forecast", str(trace), "--json"], root)
+    r.check_returncode()
+    payload = json.loads(r.stdout)
+    assert payload["confidence"] <= 0.25
+    assert payload["metadata"]["signal_quality"]["poor"] is True
+    assert set(payload["metadata"]["signal_quality"]["missing"]) == {"grad_norm", "curvature"}
+    r = _run_cli(["forecast", str(trace)], root)
+    assert "signal-poor" in r.stdout
+
+
 def test_cli_space_json(tmp_path):
     root = Path(__file__).resolve().parents[1]
     src = tmp_path / "sample_model.py"

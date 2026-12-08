@@ -214,6 +214,9 @@ python -m tensorearch ablate <trace.json> --kind <kind> --target <target> --json
 python -m tensorearch adapt --adapter source --input model.py --output trace.json
 python -m tensorearch adapt --adapter transformer --input desc.json --output trace.json
 python -m tensorearch adapt --adapter family --family diffusion_unet --input desc.json --output trace.json
+python -m tensorearch adapt --adapter checkpoint --input model.pt --output trace.json --batch-size 32 --latency-ms 571
+python -m tensorearch inspect model.pt --json            # a PyTorch checkpoint works wherever a trace does
+python -m tensorearch compare before.pt after.pt --json
 python -m tensorearch space --source-file path/to/model.py --json
 python -m tensorearch diagnose --source-file path/to/script.py --json
 python -m tensorearch export --mode inspect --left <trace.json> --output out.json --json
@@ -228,6 +231,22 @@ dist\tensorearch.exe space --source-file model.py --json
 dist\tensorearch.exe diagnose --source-file script.py --json
 dist\tensorearch.exe adapt --adapter source --input model.py --output trace.json
 ```
+
+`adapt` writes a full trace (system / slices / edges) with the analysis report merged in, so its
+output can be fed straight back into `inspect` / `compare` / `ablate` / `export`. Loading a bare
+analysis report (only `summary` and per-slice metrics) as a trace is refused instead of silently
+producing an all-zero graph.
+
+### PyTorch checkpoints
+
+`.pt` / `.pth` / `.ckpt` / `.bin` files in torch's zip format are read directly, **without torch**
+and without executing anything stored in the file (a restricted unpickler turns tensor references
+into lightweight records; any other global becomes an inert placeholder). Slices are built from the
+real weights: per-layer attention and FFN, the embedding, and the output head (a head tied to the
+embedding reuses its weights, counted once). `weight_bytes` is the actual parameter size (MB),
+`flops` is 2 × matmul parameters × tokens (GFLOP), and each slice's metadata carries the weight L2
+norm, RMS, max |w| and non-finite count. A checkpoint holds no timing, so pass
+`--latency-ms` / `--tokens-per-sec` (and `--batch-size` / `--seq-len`) to `adapt` if you want them.
 
 ### Supported Languages (20)
 
