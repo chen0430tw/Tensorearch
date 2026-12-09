@@ -158,3 +158,48 @@ def test_cli_inspect_compare_and_adapt_accept_pt(tmp_path):
     bb = inspect_checkpoint(b)["buckets"]
     aa = inspect_checkpoint(a)["buckets"]
     assert bb["blk2.ffn"].summary()["weight_norm"] > 3 * aa["blk2.ffn"].summary()["weight_norm"]
+
+
+def test_compare_reports_per_slice_weight_norms(tmp_path):
+    torch.manual_seed(0)
+    a = _save(tmp_path, TinyLM(), "a.pt")
+    torch.manual_seed(0)
+    m = TinyLM()
+    with torch.no_grad():
+        m.layers[2].ffn.w3.weight.mul_(10)
+    b = _save(tmp_path, m, "b.pt")
+    ga, gb = graph_from_checkpoint(a), graph_from_checkpoint(b)
+
+    r = _cli(["compare", str(a), str(b), "--json"])
+    r.check_returncode()
+    w = json.loads(r.stdout)["weights"]
+    rows = {row["slice_id"]: row for row in w["slices"]}
+    assert w["matched_slices"] == 8 and not w["only_left"] and not w["only_right"]
+    ffn_a = next(s for s in ga.slices if s.slice_id == "blk2.ffn").metadata["weight_norm"]
+    ffn_b = next(s for s in gb.slices if s.slice_id == "blk2.ffn").metadata["weight_norm"]
+    assert rows["blk2.ffn"]["left_weight_norm"] == pytest.approx(ffn_a)
+    assert rows["blk2.ffn"]["norm_delta_pct"] == pytest.approx((ffn_b - ffn_a) / ffn_a * 100)
+    assert rows["blk2.ffn"]["norm_delta_pct"] > 100
+    for sid in ("embed", "blk0.attn", "blk1.ffn", "lm_head"):      # same seed: untouched
+        assert rows[sid]["norm_delta_pct"] == pytest.approx(0.0, abs=1e-9)
+    assert rows["lm_head"]["tied_to"] == "embed"
+    assert w["max_abs_delta_pct"] == pytest.approx(rows["blk2.ffn"]["norm_delta_pct"])
+    assert w["left_total_params"] == w["right_total_params"] == sum(p.numel() for p in m.parameters())
+    assert w["global_norm_delta_pct"] > 0
+
+    r = _cli(["compare", str(a), str(b)])
+    r.check_returncode()
+    text = r.stdout.splitlines()
+    i = text.index("top 8 slices by |norm change|:")
+    assert text[i + 1].split()[0] == "blk2.ffn"
+    assert any(line.startswith("global_norm=") for line in text)
+
+
+def test_compare_without_weights_has_no_weight_section():
+    ex = ROOT / "examples"
+    traces = sorted(p for p in ex.glob("*.json") if "trace" in p.name)[:2]
+    if len(traces) < 2:
+        pytest.skip("need two example traces")
+    r = _cli(["compare", str(traces[0]), str(traces[1]), "--json"])
+    r.check_returncode()
+    assert "weights" not in json.loads(r.stdout)
